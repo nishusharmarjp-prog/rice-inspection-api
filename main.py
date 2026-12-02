@@ -33,35 +33,38 @@ async def analyze_rice(file: UploadFile = File(...)):
     img = cv2.resize(img, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (7, 7), 0)
 
-    # Top-Hat transform completely removes uneven lighting & sheet glare
-    # and isolates bright rice grains cleanly on any dark/colored background
-    tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
-    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, tophat_kernel)
+    # Adaptive Gaussian Threshold: compares every grain directly against its local surrounding background
+    # Works reliably on dark, grey, or blue sheets without zeroing out grains
+    grain_mask = cv2.adaptiveThreshold(
+        blurred,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        blockSize=81,
+        C=-25
+    )
 
-    # Smooth slight internal grain shading so full grain length is captured
-    blurred = cv2.GaussianBlur(tophat, (5, 5), 0)
-    _, grain_mask = cv2.threshold(blurred, 45, 255, cv2.THRESH_BINARY)
+    # Clean tiny dust dots and keep solid full-length grains
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
 
-    # Close any tiny split inside a single grain and remove dust specks
     close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_CLOSE, close_kernel, iterations=1)
 
-    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
-
     contours, _ = cv2.findContours(grain_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    # Calibrated to your ~16-18cm coin-free camera height for 8.50mm x 1.85mm grains
-    pixels_per_mm = 5.20
+    # Coin-free calibration factor for ~16-18cm camera height (matches 8.50mm x 1.85mm)
+    pixels_per_mm = 7.45
 
     lengths = []
     widths = []
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        # Filter out dust specks and oversized background artifacts
-        if area < 90 or area > 5000:
+        # Filter out small dust spots and oversized glare patches
+        if area < 180 or area > 7000:
             continue
 
         rect = cv2.minAreaRect(cnt)
@@ -74,7 +77,7 @@ async def analyze_rice(file: UploadFile = File(...)):
         width_mm = round(raw_wid_px / pixels_per_mm, 2)
 
         # Valid rice grain dimensions filter
-        if 3.0 <= length_mm <= 14.5 and 0.9 <= width_mm <= 3.6:
+        if 3.0 <= length_mm <= 14.5 and 0.9 <= width_mm <= 3.8:
             lengths.append(length_mm)
             widths.append(width_mm)
 
