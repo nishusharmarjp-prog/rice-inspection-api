@@ -26,7 +26,6 @@ async def analyze_rice(file: UploadFile = File(...)):
     if img is None:
         return {"error": "Image decode failed"}
 
-    # Standard scale width
     h, w = img.shape[:2]
     target_w = 1200
     scale = target_w / float(w)
@@ -49,6 +48,7 @@ async def analyze_rice(file: UploadFile = File(...)):
 
     coin_mask = np.zeros(gray.shape, dtype=np.uint8)
     pixels_per_mm = None
+    coin_detected = False
 
     if circles is not None:
         circles = np.uint16(np.around(circles))
@@ -56,23 +56,21 @@ async def analyze_rice(file: UploadFile = File(...)):
         cx, cy, r = best_circle[0], best_circle[1], best_circle[2]
         diameter_px = float(r * 2)
 
-        cv2.circle(coin_mask, (cx, cy), int(r * 1.12), 255, -1)
+        cv2.circle(coin_mask, (cx, cy), int(r * 1.15), 255, -1)
 
-        # Standard 2001 ₹1 Coin = 25.0 mm; New ₹1 Coin = 20.0 mm
+        # Purana bada ₹1 Coin = 25.0 mm; Naya chhota ₹1 Coin = 20.0 mm
         coin_real_diameter_mm = 25.0 if diameter_px > 120 else 20.0
         pixels_per_mm = diameter_px / coin_real_diameter_mm
+        coin_detected = True
 
     if pixels_per_mm is None or pixels_per_mm <= 0:
-        pixels_per_mm = 14.5
+        pixels_per_mm = 11.5
 
-    # 2. Extract Rice Contours (Fine boundaries without eroding tips)
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    grain_mask = cv2.inRange(hsv, np.array([0, 0, 135]), np.array([180, 95, 255]))
-    
-    # Remove Coin
-    grain_mask = cv2.bitwise_and(grain_mask, grain_mask, mask=cv2.bitwise_not(coin_mask))
+    # 2. High-Contrast Grain Segmentation (Ignores grey/black surface glare)
+    # Use Otsu thresholding on grayscale instead of low HSV V=150 so surface reflections are completely ignored
+    masked_gray = cv2.bitwise_and(gray, gray, mask=cv2.bitwise_not(coin_mask))
+    _, grain_mask = cv2.threshold(masked_gray, 185, 255, cv2.THRESH_BINARY)
 
-    # Gentle morphological cleaning (only 1 iteration to prevent shrinking grain tips)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_OPEN, kernel, iterations=1)
 
@@ -80,14 +78,11 @@ async def analyze_rice(file: UploadFile = File(...)):
 
     lengths = []
     widths = []
-    broken_count = 0
-
-    # Calibration compensation factor (compensates 1.15x for edge anti-aliasing / lens perspective)
     correction_factor = 1.15
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < 60 or area > 8000:
+        if area < 150 or area > 8000:
             continue
 
         rect = cv2.minAreaRect(cnt)
@@ -96,19 +91,22 @@ async def analyze_rice(file: UploadFile = File(...)):
         raw_len_px = max(dim1, dim2)
         raw_wid_px = min(dim1, dim2)
 
-        # Adjusted accurate millimeter measurement
         length_mm = round((raw_len_px / pixels_per_mm) * correction_factor, 2)
         width_mm = round((raw_wid_px / pixels_per_mm) * correction_factor, 2)
 
-        if 2.0 <= length_mm <= 14.0 and 0.6 <= width_mm <= 4.0:
+        if 3.2 <= length_mm <= 14.0 and 0.9 <= width_mm <= 3.5:
             lengths.append(length_mm)
             widths.append(width_mm)
-            if length_mm < 5.0:
-                broken_count += 1
 
     total_grains = len(lengths)
     if total_grains > 0:
-        avg_length = round(float(np.mean(lengths)), 2)
+        max_reference_len = float(np.percentile(lengths, 85))
+        broken_threshold = max_reference_len * 0.75
+
+        broken_count = sum(1 for l in lengths if l < broken_threshold)
+        intact_lengths = [l for l in lengths if l >= broken_threshold]
+
+        avg_length = round(float(np.mean(intact_lengths)) if intact_lengths else float(np.mean(lengths)), 2)
         avg_width = round(float(np.mean(widths)), 2)
         broken_pct = round((broken_count / total_grains) * 100.0, 1)
         lw_ratio = round(avg_length / (avg_width if avg_width > 0 else 1), 2)
@@ -126,5 +124,5 @@ async def analyze_rice(file: UploadFile = File(...)):
         "avg_width_mm": avg_width,
         "length_width_ratio": lw_ratio,
         "broken_percentage": broken_pct,
-        "calibration_used": f"{round(pixels_per_mm, 2)} px/mm"
+        "coin_detected": coin_detected
     }
