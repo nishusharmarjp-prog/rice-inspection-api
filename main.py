@@ -32,26 +32,32 @@ async def analyze_rice(file: UploadFile = File(...)):
     scale = target_w / float(w)
     img = cv2.resize(img, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # Convert to LAB color space: 'L' channel separates lightness from background color (Blue or Black)
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
 
-    # Calibrated directly from your 8.50mm x 1.85mm rice sample at standard 1-hand-span (~16cm) camera height
-    # No coin required!
-    pixels_per_mm = 8.62
+    # Smooth slight paper texture/glare
+    blurred_l = cv2.GaussianBlur(l_channel, (5, 5), 0)
 
-    # High-contrast threshold to isolate pure white rice grains and ignore dark/grey surface glare
-    _, grain_mask = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY)
+    # Automatic Otsu thresholding adapts to any lighting and works on both Blue & Black sheets
+    otsu_thresh, _ = cv2.threshold(blurred_l, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Slightly raise threshold above Otsu to ignore faint background glare
+    _, grain_mask = cv2.threshold(blurred_l, min(otsu_thresh + 15, 235), 255, cv2.THRESH_BINARY)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_OPEN, kernel, iterations=1)
 
     contours, _ = cv2.findContours(grain_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+    # Coin-free calibration factor for ~1 hand-span (15-18cm) height
+    pixels_per_mm = 8.62
+
     lengths = []
     widths = []
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        # Filter out tiny dust particles or large background glare
+        # Filter out dust/glare spots
         if area < 120 or area > 6000:
             continue
 
@@ -71,7 +77,6 @@ async def analyze_rice(file: UploadFile = File(...)):
 
     total_grains = len(lengths)
     if total_grains > 0:
-        # Industry standard: Broken grain = shorter than 75% (3/4th) of intact grain length
         max_reference_len = float(np.percentile(lengths, 85))
         broken_threshold = max_reference_len * 0.75
 
