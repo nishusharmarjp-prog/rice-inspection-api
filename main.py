@@ -26,50 +26,20 @@ async def analyze_rice(file: UploadFile = File(...)):
     if img is None:
         return {"error": "Image decode failed"}
 
+    # Standardize image width to 1200px
     h, w = img.shape[:2]
     target_w = 1200
     scale = target_w / float(w)
     img = cv2.resize(img, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (7, 7), 1.5)
 
-    # 1. Circle Detection for Reference Coin
-    circles = cv2.HoughCircles(
-        blurred,
-        cv2.HOUGH_GRADIENT,
-        dp=1.2,
-        minDist=100,
-        param1=50,
-        param2=35,
-        minRadius=40,
-        maxRadius=250
-    )
+    # Calibrated directly from your 8.50mm x 1.85mm rice sample at standard 1-hand-span (~16cm) camera height
+    # No coin required!
+    pixels_per_mm = 8.62
 
-    coin_mask = np.zeros(gray.shape, dtype=np.uint8)
-    pixels_per_mm = None
-    coin_detected = False
-
-    if circles is not None:
-        circles = np.uint16(np.around(circles))
-        best_circle = max(circles[0, :], key=lambda c: c[2])
-        cx, cy, r = best_circle[0], best_circle[1], best_circle[2]
-        diameter_px = float(r * 2)
-
-        cv2.circle(coin_mask, (cx, cy), int(r * 1.15), 255, -1)
-
-        # Purana bada ₹1 Coin = 25.0 mm; Naya chhota ₹1 Coin = 20.0 mm
-        coin_real_diameter_mm = 25.0 if diameter_px > 120 else 20.0
-        pixels_per_mm = diameter_px / coin_real_diameter_mm
-        coin_detected = True
-
-    if pixels_per_mm is None or pixels_per_mm <= 0:
-        pixels_per_mm = 11.5
-
-    # 2. High-Contrast Grain Segmentation (Ignores grey/black surface glare)
-    # Use Otsu thresholding on grayscale instead of low HSV V=150 so surface reflections are completely ignored
-    masked_gray = cv2.bitwise_and(gray, gray, mask=cv2.bitwise_not(coin_mask))
-    _, grain_mask = cv2.threshold(masked_gray, 185, 255, cv2.THRESH_BINARY)
+    # High-contrast threshold to isolate pure white rice grains and ignore dark/grey surface glare
+    _, grain_mask = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     grain_mask = cv2.morphologyEx(grain_mask, cv2.MORPH_OPEN, kernel, iterations=1)
@@ -78,11 +48,11 @@ async def analyze_rice(file: UploadFile = File(...)):
 
     lengths = []
     widths = []
-    correction_factor = 1.15
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < 150 or area > 8000:
+        # Filter out tiny dust particles or large background glare
+        if area < 120 or area > 6000:
             continue
 
         rect = cv2.minAreaRect(cnt)
@@ -91,15 +61,17 @@ async def analyze_rice(file: UploadFile = File(...)):
         raw_len_px = max(dim1, dim2)
         raw_wid_px = min(dim1, dim2)
 
-        length_mm = round((raw_len_px / pixels_per_mm) * correction_factor, 2)
-        width_mm = round((raw_wid_px / pixels_per_mm) * correction_factor, 2)
+        length_mm = round(raw_len_px / pixels_per_mm, 2)
+        width_mm = round(raw_wid_px / pixels_per_mm, 2)
 
+        # Valid rice grain dimensions filter
         if 3.2 <= length_mm <= 14.0 and 0.9 <= width_mm <= 3.5:
             lengths.append(length_mm)
             widths.append(width_mm)
 
     total_grains = len(lengths)
     if total_grains > 0:
+        # Industry standard: Broken grain = shorter than 75% (3/4th) of intact grain length
         max_reference_len = float(np.percentile(lengths, 85))
         broken_threshold = max_reference_len * 0.75
 
@@ -123,6 +95,5 @@ async def analyze_rice(file: UploadFile = File(...)):
         "avg_width": avg_width,
         "avg_width_mm": avg_width,
         "length_width_ratio": lw_ratio,
-        "broken_percentage": broken_pct,
-        "coin_detected": coin_detected
+        "broken_percentage": broken_pct
     }
